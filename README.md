@@ -75,6 +75,7 @@ uses `key = value` with `#` comments. Omitted keys use the defaults below.
 | `settle_seconds` | `5` | Seconds to wait after pinning or repinning. Set `0` to skip. |
 | `gpu_pci` | `auto` | Select the only device bound to `amdgpu`, or specify a PCI address like `0000:66:00.0`. |
 | `monitor_gpu` | `false` | Set `true` to watch `/dev/kmsg` for resets and timeouts on the selected GPU. |
+| `clock_alert_percent` | `5` | Allowed shortfall from each clock target, in percent (1–99). `0` disables frequency monitoring. |
 
 Each frequency can be `off` independently. For CPU-only measurements, set
 just `cpu_mhz`. No AMD GPU is needed unless GPU clocks, FCLK or monitoring
@@ -99,6 +100,26 @@ cat "$gpu/pp_od_clk_voltage" "$gpu/pp_dpm_fclk"
 If a control is missing, disable that setting. If `/dev/kmsg` is unavailable
 even as root, set `monitor_gpu = false` to run without reset detection and
 automatic repinning.
+
+### Frequency warnings during timing jobs
+
+The daemon samples enabled clocks once per second after granting the job.
+Three consecutive readings more than `clock_alert_percent` below target
+trigger a warning on the client's stderr and in `journalctl -u jobq`:
+
+```text
+jobq: NOTICE WARNING: slowest busy CPU below target for 3 consecutive samples: 604 MHz now, target 3000 MHz (tolerance 5%)
+```
+
+The CPU reading is the lowest `cpuinfo_avg_freq` among logical CPUs at least
+50% busy over the interval. The GPU reading is `sclk` from AMD hwmon when
+GPU utilization is at least 10%. FCLK uses AMD `gpu_metrics` v3.0. These
+are host-wide measurements. An idle CPU or GPU does not count as a dip.
+Unavailable telemetry generates a separate warning after three failed samples.
+
+Warnings are advisory, once per clock and warning type per job. They don't
+change the exit code or trigger retries. Short jobs and brief dips can escape
+detection. `monitor_gpu` controls reset detection independently.
 
 ## How jobs get a turn
 

@@ -12,6 +12,7 @@ pub struct Config {
     pub settle_seconds: u32,
     pub gpu_pci: String,
     pub monitor_gpu: bool,
+    pub clock_alert_percent: u8,
 }
 
 impl Default for Config {
@@ -24,6 +25,7 @@ impl Default for Config {
             settle_seconds: 5,
             gpu_pci: "auto".into(),
             monitor_gpu: false,
+            clock_alert_percent: 5,
         }
     }
 }
@@ -41,9 +43,9 @@ pub fn pci_address(s: &str) -> bool {
 impl Config {
     pub fn summary(&self) -> String {
         let freq = |v: Option<u32>| v.map_or_else(|| "off".into(), |n| n.to_string());
-        format!("reserve_gib={} cpu_mhz={} gpu_mhz={} fclk_mhz={} settle_seconds={} gpu_pci={} monitor_gpu={}",
+        format!("reserve_gib={} cpu_mhz={} gpu_mhz={} fclk_mhz={} settle_seconds={} gpu_pci={} monitor_gpu={} clock_alert_percent={}",
             self.reserve_gib, freq(self.cpu_mhz), freq(self.gpu_mhz), freq(self.fclk_mhz),
-            self.settle_seconds, self.gpu_pci, self.monitor_gpu)
+            self.settle_seconds, self.gpu_pci, self.monitor_gpu, self.clock_alert_percent)
     }
 
     pub fn load(path: &Path) -> io::Result<Self> {
@@ -87,6 +89,10 @@ impl Config {
                 "settle_seconds" => cfg.settle_seconds = v.parse().map_err(|_| invalid())?,
                 "gpu_pci" if v == "auto" || pci_address(v) => cfg.gpu_pci = v.to_ascii_lowercase(),
                 "monitor_gpu" => cfg.monitor_gpu = v.parse().map_err(|_| invalid())?,
+                "clock_alert_percent" => {
+                    cfg.clock_alert_percent =
+                        v.parse().ok().filter(|n| *n < 100).ok_or_else(invalid)?
+                }
                 _ => return Err(invalid()),
             }
         }
@@ -133,6 +139,7 @@ mod tests {
             "gpu_mhz=off\ngpu_mhz=1",
             "fclk=123",
             "monitor_gpu=yes",
+            "clock_alert_percent=100",
         ] {
             assert!(Config::parse(text).is_err());
         }

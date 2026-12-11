@@ -61,6 +61,27 @@ fn line(r: &mut BufReader<UnixStream>) -> String {
     s.trim_end().into()
 }
 #[test]
+fn timing_telemetry_warning_is_advisory_and_scoped_to_grant() {
+    let (_dir, mut b) = fixture();
+    b.clocks.config.gpu_pci = "absent-test-device".into();
+    b.clocks.config.fclk_mhz = Some(1960);
+    let mut client = peer(&mut b, 1, 1000);
+    b.message(1, "V1 run timing 1 test").unwrap();
+    assert!(b.check_frequencies().is_none());
+    b.schedule().unwrap();
+    assert_eq!(line(&mut client), "QUEUED 1");
+    assert_eq!(line(&mut client), "GRANT");
+    for _ in 0..5 {
+        b.frequencies.as_mut().unwrap().1.next = Instant::now();
+        assert!(b.check_frequencies().is_some());
+    }
+    assert!(line(&mut client).starts_with("NOTICE WARNING: FCLK frequency telemetry unavailable"));
+    assert!(!b.message(1, "DONE").unwrap());
+    assert_eq!(line(&mut client), "FINISHED");
+    b.drop_peer(1);
+    assert!(b.frequencies.is_none());
+}
+#[test]
 fn exclusive_without_clock_controls_and_custom_reserve() {
     let dir = TestDir::new();
     let mut b = Broker::new(&dir.0, None, Config::default()).unwrap();

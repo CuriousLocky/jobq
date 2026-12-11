@@ -2,6 +2,8 @@
 mod clocks;
 #[path = "../config.rs"]
 mod config;
+#[path = "../frequency.rs"]
+mod frequency;
 use clocks::Clocks;
 use config::Config;
 use jobq::error;
@@ -78,6 +80,7 @@ struct Broker {
     leases: PathBuf,
     drain_marker: PathBuf,
     clocks: Clocks,
+    frequencies: Option<(u64, frequency::Monitor)>,
     kmsg: Option<File>,
     hold: String,
     recovering: bool,
@@ -101,6 +104,7 @@ impl Broker {
             peers: BTreeMap::new(),
             leases,
             clocks: Clocks::new(dir, config),
+            frequencies: None,
             kmsg,
             hold,
             recovering: false,
@@ -113,6 +117,13 @@ impl Broker {
         })
     }
     fn drop_peer(&mut self, id: u64) {
+        if self
+            .frequencies
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner == id)
+        {
+            self.frequencies = None;
+        }
         if self
             .peers
             .remove(&id)
@@ -313,7 +324,25 @@ impl Broker {
         self.tick += 1;
         self.users.insert(p.uid, self.tick);
         self.roles.insert((p.uid, p.role.clone()), self.tick);
-        p.say("GRANT")
+        p.say("GRANT")?;
+        if p.timing {
+            self.frequencies = frequency::Monitor::new(&self.clocks.config).map(|m| (id, m));
+        }
+        Ok(())
+    }
+    fn check_frequencies(&mut self) -> Option<Duration> {
+        let (id, monitor) = self.frequencies.as_mut()?;
+        let peer = self.peers.get_mut(id)?;
+        if peer.phase != Phase::Running || peer.invalid {
+            return None;
+        }
+        if Instant::now() >= monitor.next {
+            for warning in monitor.sample(&self.clocks.config) {
+                eprintln!("timing job {id}: {warning}");
+                let _ = peer.say(&format!("NOTICE WARNING: {warning}"));
+            }
+        }
+        Some(monitor.next.saturating_duration_since(Instant::now()))
     }
     fn schedule(&mut self) -> io::Result<Option<Duration>> {
         if self.draining {
@@ -444,6 +473,9 @@ fn serve(listener: UnixListener, admin_listener: UnixListener, mut b: Broker) ->
             pollfd(admin_listener.as_raw_fd()),
         ];
         let mut ids = Vec::new();
+        if let Some(wait) = b.check_frequencies() {
+            timeout = Some(timeout.map_or(wait, |t| t.min(wait)));
+        }
         b.peers
             .retain(|_, p| p.phase != Phase::Hello || p.since.elapsed() < Duration::from_secs(10));
         for (id, p) in &b.peers {
