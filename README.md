@@ -148,6 +148,24 @@ Keep `/run/jobqd` private to the host.
 
 ## Maintenance and recovery
 
+On Linux 6.5+ with writable cgroup v2, the host daemon puts the waiting
+`jobq` process in a child cgroup of its existing session or container before
+granting work. Its children inherit that group, including processes that
+start a new session. This requires a direct Unix socket connection; a socket
+proxy would identify the proxy process as the client.
+
+If `jobq` dies, `jobq status` shows the reservation as `detached` while
+descendants are alive. A detached timing job keeps its exclusive turn and
+clock settings. A detached shared job still counts against the memory budget.
+The host releases the reservation automatically when the group empties,
+including after a broker restart. Workloads must stay in the inherited
+cgroup tree; don't move them to independent services or scopes.
+
+If the kernel doesn't support `SO_PEERPIDFD` or the host can't create the
+group, the daemon logs `host tracking unavailable` and uses client
+confirmation. A lost client in this mode, an old untracked lease, or a
+group whose identity can't be verified on restart still requires recovery.
+
 ```sh
 jobq status
 sudo journalctl -u jobq -n 50
@@ -156,7 +174,8 @@ sudo ls -l /run/jobqd/leases
 
 - `recovering=true`: admission is paused until a monitored GPU recovery.
 - `hold=...`: read the reason and the journal. If a client disappeared,
-  confirm with its owner that the command **and descendants** have exited.
+  and left an unconfirmed lease, confirm with its owner that the command
+  **and descendants** have exited.
   Stop the service, remove only the confirmed abandoned lease from
   `/run/jobqd/leases/`, then start it again. Keep `clock-snapshot` so
   jobqd can retry restoration.
@@ -173,3 +192,13 @@ first. The installer no longer invokes a script from a user's home directory.
 **Uninstall:** `sudo jobqd uninstall` waits for running jobs, restores clocks
 and removes the managed service and binaries. It refuses cleanup with
 unconfirmed leases or a saved clock snapshot. `/etc/jobqd.conf` is preserved.
+
+## Testing
+
+Run `cargo test --locked` for unit tests. To exercise client crashes and
+daemon recovery against real cgroup v2 without touching the installed queue
+or hardware clocks, run:
+
+```sh
+systemd-run --user --scope -p Delegate=yes python3 tests/crash.py
+```

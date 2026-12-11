@@ -4,6 +4,8 @@ mod clocks;
 mod config;
 #[path = "../frequency.rs"]
 mod frequency;
+#[path = "../workload.rs"]
+mod workload;
 use clocks::Clocks;
 use config::Config;
 use jobq::error;
@@ -22,6 +24,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
+use workload::Workload;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
@@ -41,6 +44,7 @@ struct Peer {
     admin: bool,
     sock: UnixStream,
     uid: u32,
+    pid: i32,
     phase: Phase,
     input: Vec<u8>,
     role: String,
@@ -77,6 +81,8 @@ fn memory() -> io::Result<(u64, u64)> {
 }
 struct Broker {
     peers: BTreeMap<u64, Peer>,
+    workloads: BTreeMap<u64, Workload>,
+    restore_after_restart: bool,
     leases: PathBuf,
     drain_marker: PathBuf,
     clocks: Clocks,
@@ -94,14 +100,28 @@ impl Broker {
     fn new(dir: &Path, kmsg: Option<File>, config: Config) -> io::Result<Self> {
         let leases = dir.join("leases");
         fs::create_dir_all(&leases)?;
-        let hold = if fs::read_dir(&leases)?.next().is_some() {
-            "unconfirmed workloads: inspect leases before resuming".into()
-        } else {
-            String::new()
-        };
+        let mut workloads = BTreeMap::new();
+        let mut hold = String::new();
+        for entry in fs::read_dir(&leases)? {
+            let entry = entry?;
+            let record = fs::read_to_string(entry.path())?;
+            let tracked = entry
+                .file_name()
+                .to_string_lossy()
+                .parse::<u64>()
+                .ok()
+                .and_then(|id| Workload::load(id, &record).map(|w| (id, w)));
+            if let Some((id, work)) = tracked {
+                workloads.insert(id, work);
+            } else {
+                hold = "unconfirmed workloads: inspect leases before resuming".into();
+            }
+        }
         let drain_marker = dir.join("draining");
         Ok(Self {
             peers: BTreeMap::new(),
+            restore_after_restart: !workloads.is_empty(),
+            workloads,
             leases,
             clocks: Clocks::new(dir, config),
             frequencies: None,
@@ -129,9 +149,41 @@ impl Broker {
             .remove(&id)
             .is_some_and(|p| p.phase == Phase::Running)
         {
-            self.hold = format!("unconfirmed workload {id}; admission stopped");
-            eprintln!("{}", self.hold);
+            if self.workloads.get(&id).is_some_and(|w| w.group.is_some()) {
+                eprintln!("job {id}: client disconnected; tracking remaining processes");
+            } else {
+                self.hold = format!("unconfirmed workload {id}; admission stopped");
+                eprintln!("{}", self.hold);
+            }
         }
+    }
+    fn reap(&mut self) -> io::Result<()> {
+        let mut completed = Vec::new();
+        for (&id, work) in &self.workloads {
+            if self.peers.contains_key(&id) {
+                continue;
+            }
+            if let Some(group) = &work.group {
+                if group
+                    .empty()
+                    .map_err(|e| error(format!("cannot verify workload {id}: {e}")))?
+                {
+                    completed.push(id);
+                }
+            }
+        }
+        for id in completed {
+            fs::remove_file(self.leases.join(id.to_string()))?;
+            if let Some(group) = self.workloads.remove(&id).and_then(|w| w.group) {
+                group.cleanup();
+            }
+        }
+        Ok(())
+    }
+    fn tracking_disconnected(&self) -> bool {
+        self.workloads
+            .iter()
+            .any(|(id, w)| w.group.is_some() && !self.peers.contains_key(id))
     }
     fn abort_waiters(&mut self, reason: &str) {
         self.peers.retain(|_, p| {
@@ -212,7 +264,10 @@ impl Broker {
         let p = &self.peers[&id];
         if p.phase == Phase::Running && fields == ["DONE"] {
             self.check_events();
-            fs::remove_file(self.leases.join(id.to_string()))?;
+            if self.workloads[&id].group.is_none() {
+                fs::remove_file(self.leases.join(id.to_string()))?;
+                self.workloads.remove(&id);
+            }
             let p = self.peers.get_mut(&id).unwrap();
             p.phase = Phase::Hello;
             p.say(if p.invalid { "INVALID" } else { "FINISHED" })?;
@@ -238,6 +293,19 @@ impl Broker {
                         _ => continue,
                     };
                     status += &format!("{label} {}\n", p.info(*i));
+                }
+                for (id, work) in &self.workloads {
+                    if !self.peers.contains_key(id) {
+                        status += &format!(
+                            "{} {}\n",
+                            if work.group.is_some() {
+                                "detached"
+                            } else {
+                                "unconfirmed"
+                            },
+                            work.info
+                        );
+                    }
                 }
                 self.peers.get_mut(&id).unwrap().say(&(status + "END"))?;
                 Ok(false)
@@ -319,12 +387,28 @@ impl Broker {
     }
     fn grant(&mut self, id: u64) -> io::Result<()> {
         let p = self.peers.get_mut(&id).unwrap();
-        fs::write(self.leases.join(id.to_string()), p.info(id))?;
+        let lease = self.leases.join(id.to_string());
+        self.workloads.insert(id, Workload::grant(id, p, &lease)?);
         p.phase = Phase::Running;
         self.tick += 1;
         self.users.insert(p.uid, self.tick);
         self.roles.insert((p.uid, p.role.clone()), self.tick);
-        p.say("GRANT")?;
+        match p.sock.write(b"GRANT\n") {
+            Ok(6) => (),
+            result => {
+                eprintln!("job {id}: grant delivery failed: {result:?}");
+                // A short write could be interpreted as GRANT by an older
+                // client at EOF. Only discard an untracked lease if no bytes
+                // were delivered.
+                if matches!(result, Err(_) | Ok(0)) && self.workloads[&id].group.is_none() {
+                    fs::remove_file(lease)?;
+                    self.workloads.remove(&id);
+                    p.phase = Phase::Hello;
+                }
+                self.drop_peer(id);
+                return Ok(());
+            }
+        }
         if p.timing {
             self.frequencies = frequency::Monitor::new(&self.clocks.config).map(|m| (id, m));
         }
@@ -345,8 +429,11 @@ impl Broker {
         Some(monitor.next.saturating_duration_since(Instant::now()))
     }
     fn schedule(&mut self) -> io::Result<Option<Duration>> {
+        self.reap()?;
         if self.draining {
-            if !self.peers.values().any(|p| p.phase == Phase::Running) {
+            if !self.peers.values().any(|p| p.phase == Phase::Running)
+                && !self.tracking_disconnected()
+            {
                 let clean = fs::read_dir(&self.leases)?.next().is_none();
                 if clean {
                     self.clocks.restore()?
@@ -369,20 +456,16 @@ impl Broker {
             self.abort_waiters(&self.hold.clone());
             return Ok(None);
         }
-        if self.recovering
-            || self
-                .peers
-                .values()
-                .any(|p| p.phase == Phase::Running && p.timing)
-        {
+        if self.recovering || self.workloads.values().any(|w| w.timing) {
             return Ok(None);
         }
-        let running: u64 = self
-            .peers
-            .values()
-            .filter(|p| p.phase == Phase::Running)
-            .map(|p| p.mem)
-            .sum();
+        // A previous daemon's pin may predate a profile change. Do not
+        // reuse that snapshot for the next timing grant.
+        if self.restore_after_restart {
+            self.clocks.restore()?;
+            self.restore_after_restart = false;
+        }
+        let running: u64 = self.workloads.values().map(|p| p.mem).sum();
         let (total, available) = memory()?;
         let mut budget = available
             .min(total.saturating_sub(running))
@@ -404,6 +487,9 @@ impl Broker {
                     return Ok(Some(wait));
                 }
                 self.grant(id)?;
+                if !self.peers.contains_key(&id) {
+                    return Ok(Some(Duration::ZERO));
+                }
                 self.turn_non = true;
                 return Ok(None);
             }
@@ -421,7 +507,7 @@ impl Broker {
             .then_some(Duration::from_secs(2)))
     }
 }
-fn uid(sock: &UnixStream) -> io::Result<u32> {
+fn credentials(sock: &UnixStream) -> io::Result<libc::ucred> {
     let mut cred = libc::ucred {
         pid: 0,
         uid: 0,
@@ -440,12 +526,12 @@ fn uid(sock: &UnixStream) -> io::Result<u32> {
     {
         return Err(io::Error::last_os_error());
     }
-    Ok(cred.uid)
+    Ok(cred)
 }
 fn serve(listener: UnixListener, admin_listener: UnixListener, mut b: Broker) -> io::Result<()> {
     listener.set_nonblocking(true)?;
     admin_listener.set_nonblocking(true)?;
-    let mut seq = 0;
+    let mut seq = b.workloads.keys().next_back().copied().unwrap_or(0);
     loop {
         if STOP.load(Ordering::Relaxed) {
             b.draining = true;
@@ -464,7 +550,12 @@ fn serve(listener: UnixListener, admin_listener: UnixListener, mut b: Broker) ->
                 None
             }
         };
-        if STOP.load(Ordering::Relaxed) && !b.peers.values().any(|p| p.phase == Phase::Running) {
+        if b.tracking_disconnected() {
+            let check = Duration::from_millis(100);
+            timeout = Some(timeout.map_or(check, |t| t.min(check)));
+        } else if STOP.load(Ordering::Relaxed)
+            && !b.peers.values().any(|p| p.phase == Phase::Running)
+        {
             return Ok(());
         }
         let mut fds = vec![
@@ -520,14 +611,15 @@ fn serve(listener: UnixListener, admin_listener: UnixListener, mut b: Broker) ->
             }
             let (sock, _) = listener.accept()?;
             sock.set_nonblocking(true)?;
-            let uid = uid(&sock)?;
+            let cred = credentials(&sock)?;
             seq += 1;
             b.peers.insert(
                 seq,
                 Peer {
                     admin,
                     sock,
-                    uid,
+                    uid: cred.uid,
+                    pid: cred.pid,
                     phase: Phase::Hello,
                     input: vec![],
                     role: String::new(),
@@ -645,7 +737,7 @@ uninstall   Abort queued jobs, wait for running jobs, restore clocks, and remove
     let private = Path::new("/run/jobqd");
     fs::set_permissions(private, fs::Permissions::from_mode(0o700))?;
     let mut b = Broker::new(private, k, cfg)?;
-    if b.hold.is_empty() {
+    if b.hold.is_empty() && b.workloads.is_empty() {
         b.clocks.restore()?;
     }
     let path = dir.join("control.sock");

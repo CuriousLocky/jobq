@@ -44,6 +44,7 @@ fn peer(b: &mut Broker, id: u64, uid: u32) -> BufReader<UnixStream> {
             admin: false,
             sock: a,
             uid,
+            pid: 0,
             phase: Phase::Hello,
             input: vec![],
             role: String::new(),
@@ -154,6 +155,20 @@ fn reset_pending_at_completion_invalidates_verdict() {
     assert!(line(&mut client).starts_with("NOTICE INVALID"));
     assert_eq!(line(&mut client), "INVALID");
 }
+#[test]
+fn disconnect_before_grant_does_not_leave_an_unconfirmed_lease() {
+    let (_dir, mut b) = fixture();
+    let client = peer(&mut b, 1, 1000);
+    b.message(1, "V1 run timing 1 alpha").unwrap();
+    drop(client);
+    assert_eq!(b.schedule().unwrap(), Some(Duration::ZERO));
+    b.schedule().unwrap();
+    assert!(b.hold.is_empty());
+    assert!(b.workloads.is_empty());
+    assert!(fs::read_dir(&b.leases).unwrap().next().is_none());
+    assert!(!b.clocks.pinned());
+}
+
 #[test]
 fn orphan_lease_survives_restart() {
     let (dir, mut b) = fixture();
