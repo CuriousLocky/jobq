@@ -2,8 +2,8 @@
 set -euo pipefail
 cd -- "$(dirname -- "$0")"
 if (( EUID != 0 )); then echo 'Run with sudo after cargo build --release --locked.' >&2; exit 1; fi
-if (( $# > 1 )) || [[ $# == 1 && $1 != --take-over && $1 != --client-only ]]; then
-    echo "Usage: sudo ./install-system [--take-over | --client-only]" >&2; exit 2
+if (( $# > 1 )) || [[ $# == 1 && $1 != --client-only ]]; then
+    echo "Usage: sudo ./install-system [--client-only]" >&2; exit 2
 fi
 if [[ ${1:-} == --client-only ]]; then
     [[ -f /usr/local/share/jobq-rs/installed ]] || { echo "No managed installation." >&2; exit 1; }
@@ -28,13 +28,18 @@ fi
 if systemctl is-active --quiet jobq.service; then
     echo 'Queue is running. Drain and uninstall it before replacing it.' >&2; exit 1
 fi
-if [[ -f /run/gpu-gc-clock-defaults.json || -e /etc/systemd/system/gpu-repin.service ]]; then
-    if [[ ${1:-} != --take-over || -z ${SUDO_USER:-} ]]; then
-        echo 'Manual clocks/repinning present. When experiments are idle use --take-over or reset-clock.' >&2
-        exit 1
-    fi
-    "$(getent passwd "$SUDO_USER" | cut -d: -f6)/Scripts/reset-clock"
+if [[ -e /run/jobqd/clock-snapshot || -e /run/jobq/clock-snapshot ]]; then
+    echo 'Restore clocks with the previous daemon before upgrading.' >&2
+    exit 1
 fi
+if [[ -f /run/gpu-gc-clock-defaults.json || -e /etc/systemd/system/gpu-repin.service ]]; then
+    echo 'Release legacy manual clocks and remove gpu-repin.service before installation.' >&2
+    exit 1
+fi
+if [[ ! -e /etc/jobqd.conf ]]; then
+    install -m 0644 jobqd.conf /etc/jobqd.conf
+fi
+target/release/jobqd check
 install -d -m 0755 "$owner"
 touch "$owner/installed"
 install -m 0755 target/release/{jobq,jobqd} /usr/local/bin/

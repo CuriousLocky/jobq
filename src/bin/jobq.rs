@@ -22,7 +22,7 @@ status   List queued and running jobs and show whether admission is on hold.
 drain    Close admission, abort queued jobs, and wait for active jobs (host root).
 
 Run options:
-  --class timing|non-timing   Exclusive pinned clocks or shared capacity (default: non-timing)
+  --class timing|non-timing   Exclusive or shared capacity (default: non-timing)
   --mem GiB                  Peak combined CPU/GPU memory in GiB (default: 12)
   --role NAME                Label for scheduling (default: $ROLE, then $USER or UID)
 
@@ -30,24 +30,23 @@ Choosing a class:
   timing      Use for measurements. Running queue jobs finish first; then
               your job runs alone across CPU and GPU. Other queued jobs wait
               until it finishes. Work outside jobq is not excluded.
-              CPU/GPU/FCLK targets: 3500/2900/2000 MHz. Allow about 5 seconds
-              to settle after pinning, in addition to queue wait. Consecutive
-              timing jobs can reuse settled clocks. Do your own workload warm-up.
+              See jobq status for optional clock targets and settle time.
+              Consecutive timing jobs can reuse settled clocks.
   non-timing  Use for builds and correctness tests. Jobs can run together on
-              automatic clocks when their declared memory fits. The broker
-              checks both reservations and available RAM, keeping 16 GiB free
+              the normal clock policy when their declared memory fits. The broker
+              checks both reservations and available RAM, keeping a host reserve
               in its admission budget. No fixed job-count limit or CPU mask.
               --mem is a reservation, not an enforced limit. Include GPU buffers.
 
 Results:
-  Normally jobq returns COMMAND's exit status. If the GPU resets during timing
+  Normally jobq returns COMMAND's exit status. If a monitored GPU resets during timing
   or completion cannot be confirmed, jobq reports this on stderr and exits 75.
   Discard that measurement and rerun when safe; jobq never retries for you.
   COMMAND can itself exit 75, so check stderr for jobq's invalid-result notice.
 
 Examples:
-  jobq run --mem 20 -- make -j32
-  ROLE=collector jobq run --class timing --mem 32 -- ./vkbench";
+  jobq run --mem 4 -- make -j4
+  ROLE=collector jobq run --class timing --mem 8 -- ./vkbench";
 extern "C" fn forward(sig: i32) {
     let pid = CHILD.load(Ordering::Relaxed);
     if pid != 0 {

@@ -1,86 +1,154 @@
-# jobq (Linux)
+# jobq
 
-Two executables: `jobqd` owns admission, clocks and the GPU event monitor;
-`jobq` runs foreground commands locally, with the caller’s UID, cwd, environment
-and terminal. The broker never receives the command. Protocol V1 uses a bounded
-line request on a local Unix socket with kernel-provided peer UID.
-Both ends must use the Rust client/protocol; the Python prototype is separate.
-
-## Install / uninstall the service
-
-From this directory, build as a regular user and deploy the built artifacts:
+Share a Linux machine for builds and benchmarks. Wrap a command in `jobq run`
+to wait for capacity, or use `--class timing` to run alone in the queue.
 
 ```sh
-cargo build --locked --release
-sudo ./install-system --take-over
-# Ready immediately for all local users.
+jobq run --mem 4 -- make -j4
+jobq run --class timing --mem 8 -- ./benchmark
 jobq status
-sudo jobqd uninstall
 ```
 
-Use `--take-over` only when existing experiments are idle: it authorizes
-releasing the legacy manual clock lock and removing the legacy repinning unit.
-It does not change the watchdog or GRUB. Installation refuses to overwrite an
-unmanaged Python service or CLI. Uninstall closes admission, aborts all pending
-requests with a diagnostic and nonzero exit, waits for granted jobs and their
-descendants, restores clocks, disables and removes the unit and installed files.
-If a lease is unconfirmed it refuses destructive cleanup. An intentionally
-released legacy manual pin is not reapplied.
+`jobqd` grants reservations. The `jobq` client starts the command **in your
+terminal**, with your user, working directory and environment. The daemon
+sees your reservation, not the command. Keep the client running until the
+command and its descendants finish.
 
-`sudo jobqd uninstall` works from any directory without Cargo, the `jobq`
-client, or the source checkout. It only removes an installation managed by
-`install-system`.
+This is a cooperative queue. It doesn't enforce memory limits, assign cores,
+or stop programs launched outside it.
 
-For a protocol-compatible client-only change, build the release and run
-`sudo ./install-system --client-only`. This atomically replaces the host CLI
-without restarting or draining the broker. Already-running clients, including
-waiters, continue on the previous executable. Containers with a copied client
-need their own replacement; a read-only bind mount of the individual binary
-keeps its old inode until remounted or the container is restarted.
+## Install on a host
 
-Cargo alone is also supported for **binary-only** installation:
-`cargo install --locked --path .` installs **both** binaries under the Cargo
-install root; `cargo uninstall jobq` removes them. Cargo has no supported
-service uninstall hook. Do not mix the Cargo-only and service installations in
-the same prefix or use root to compile untrusted Cargo build scripts.
-
-## Use
-
-`jobq run` and `jobq status` use `/run/jobq/control.sock` (0666). No sudo,
-group enrollment, or new login is needed. Status shows reservation metadata,
-not the command or its environment. This queue assumes cooperative users.
-`sudo jobq drain` uses the separate host-only `/run/jobqd/admin.sock` (0600);
-the broker refuses drain on the public socket even from UID 0. Drain aborts
-waiters and leaves admission closed for maintenance. Uninstall uses systemd.
+Use Linux with systemd and a Rust toolchain (the repo pins Rust 1.92). Build
+as your normal user. The default configuration gives you the queue and
+exclusive timing jobs **without changing clocks**.
 
 ```sh
-ROLE=compiler jobq run --mem 20 -- make -j32
-ROLE=benchmark jobq run --class timing --mem 32 -- ./vkbench
+cargo build --release --locked
+target/release/jobqd check jobqd.conf
+sudo ./install-system
+jobq status
+jobq run --mem 1 -- hostname
 ```
 
-No detached submission, CPU pinning, hard job-count limit, or isolation from
-nonparticipants. Declare peak combined CPU/GPU memory in GiB (default 12).
-Non-timing jobs share capacity, preserving 16 GiB against both MemAvailable
-and reservations. A queued timing turn drains the current non-timing wave.
-Alternate with one fitting non-timing wave under contention; prioritize the
-least recently served user then role. Only timing jobs use 3500/2900/2000 MHz
-CPU/GPU/FCLK and a five-second settle; consecutive timing jobs retain the pin.
-GPU recovery triggers a notice, clock repinning, and **exit 75** for the affected
-timing reservation. Commands are never replayed. A run whose completion could
-not be validated also returns 75.
+The installer puts both binaries in `/usr/local/bin`, creates
+`/etc/jobqd.conf` if missing, checks the configuration, and enables and starts
+`jobq.service`. All local users can run jobs and see status immediately.
+`cargo install` alone installs only the binaries.
 
-For Docker, mount `/run/jobq` and `/usr/local/bin/jobq` read-only. Do not mount
-`/run/jobqd`. No queue-related supplementary group is needed. `gpu-gc/enter.sh` does this for new
-containers. For the existing container, update the client with
-`docker cp target/release/jobq gpu-gc-env:/usr/local/bin/jobq`; use the
-home-directory forwarding instructions in `../jobq/README.md`, with this Rust
-binary instead of the Python client. Don't discard container-local installs.
+## Configure timing jobs
 
-## Recovery
+Choose a starting point, then check it on the **idle** host. Even machines
+with the same chip can expose different controls.
 
-If a granted client disappears, its command may still be running. Preserve the
-lease and hold admissions; the same rule applies on broker restart. Inspect
-`jobq status`, `journalctl -u jobq` and `/run/jobqd/leases`. Confirm with the
-owning user that the workload and descendants are gone **before** removing a
-specific abandoned lease with the service stopped. Restart to restore clocks
-and reconcile. Do not delete the clock snapshot to clear a restoration error.
+| File | CPU MHz | GPU MHz | FCLK MHz | RAM reserved for host | GPU reset monitoring |
+| --- | ---: | ---: | ---: | ---: | --- |
+| [jobqd.conf](jobqd.conf) | off | off | off | 4 GiB | off |
+| [profiles/hx370.conf](profiles/hx370.conf) | 3000 | 2900 | 1960 | 4 GiB | on |
+| [profiles/max395.conf](profiles/max395.conf) | 3500 | 2900 | 2000 | 16 GiB | on |
+
+For example, to enable the Ryzen AI 9 HX 370 profile after installation:
+
+```sh
+sudo jobqd check profiles/hx370.conf
+sudo install -m 0644 profiles/hx370.conf /etc/jobqd.conf
+sudo systemctl restart jobq
+jobq status
+jobq run --class timing --mem 1 -- true
+```
+
+`check` reads the configuration, clock interfaces and, if enabled, the kernel
+log interface. It never writes clocks. The `true` job exercises the actual
+pin, settle and restore cycle. Check `jobq status` afterward for a hold.
+The `policy` line shows configured targets, not live frequencies.
+
+To customize, edit `/etc/jobqd.conf`, run `sudo jobqd check`, then restart
+the service. Restarting aborts waiters and waits for active jobs. The file
+uses `key = value` with `#` comments. Omitted keys use the defaults below.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `reserve_gib` | `4` | Whole GiB withheld from both available RAM and the reservation budget. |
+| `cpu_mhz` | `off` | Positive integer MHz for every Linux cpufreq policy. Must fit **all** cores. |
+| `gpu_mhz` | `off` | Positive integer MHz within the AMD GPU's current `OD_SCLK` bounds. |
+| `fclk_mhz` | `off` | Exact MHz from `pp_dpm_fclk`. The daemon looks up the level number. |
+| `settle_seconds` | `5` | Seconds to wait after pinning or repinning. Set `0` to skip. |
+| `gpu_pci` | `auto` | Select the only device bound to `amdgpu`, or specify a PCI address like `0000:66:00.0`. |
+| `monitor_gpu` | `false` | Set `true` to watch `/dev/kmsg` for resets and timeouts on the selected GPU. |
+
+Each frequency can be `off` independently. For CPU-only measurements, set
+just `cpu_mhz`. No AMD GPU is needed unless GPU clocks, FCLK or monitoring
+are enabled. GPU and FCLK controls share the AMD driver's performance mode:
+jobqd requires `auto`, switches to `manual`, then returns to `auto`.
+It saves the original CPU bounds and, when changing GPU clocks, the GPU
+address and bounds for recovery. Consecutive timing jobs can reuse the pin.
+
+To find valid settings:
+
+```sh
+# CPU limits in kHz. Check for different limits on different cores.
+cat /sys/devices/system/cpu/cpufreq/policy*/cpuinfo_min_freq | sort -nu
+cat /sys/devices/system/cpu/cpufreq/policy*/cpuinfo_max_freq | sort -nu
+
+# Pick the PCI address from the driver directory, not the DRM card number.
+ls /sys/bus/pci/drivers/amdgpu/
+gpu=/sys/bus/pci/drivers/amdgpu/0000:66:00.0
+cat "$gpu/pp_od_clk_voltage" "$gpu/pp_dpm_fclk"
+```
+
+If a control is missing, disable that setting. If `/dev/kmsg` is unavailable
+even as root, set `monitor_gpu = false` to run without reset detection and
+automatic repinning.
+
+## How jobs get a turn
+
+- **`non-timing`** (default): jobs run together while they fit. `--mem` is
+  your estimate of peak combined CPU/GPU memory in whole GiB (default 12).
+  A request above total RAM minus the reserve is rejected. A request that
+  fits but exceeds the current budget waits.
+- **`timing`**: running jobs finish first. One timing job runs at a time,
+  with the configured clock policy. Under contention the queue alternates
+  between a timing job and a batch of fitting non-timing jobs.
+- Among eligible jobs the least recently served user goes first, then the
+  least recently served role, then the oldest request. Use `--role build`
+  or `ROLE=build` to label work. The fallback is `$USER` or your UID.
+
+`jobq run` normally returns the command's exit status. **Exit 75 with a
+jobq invalid-result message** means a monitored GPU event invalidated the
+measurement or the client couldn't confirm completion. Discard the result.
+The queue never replays commands. A command can also return 75 itself.
+
+## Containers
+
+Mount `/run/jobq` and `/usr/local/bin/jobq` read-only at the same paths in
+the container. Run `jobq` inside it; the command stays in the container.
+`JOBQ_SOCKET` overrides the public socket path (`/run/jobq/control.sock`).
+Keep `/run/jobqd` private to the host.
+
+## Maintenance and recovery
+
+```sh
+jobq status
+sudo journalctl -u jobq -n 50
+sudo ls -l /run/jobqd/leases
+```
+
+- `recovering=true`: admission is paused until a monitored GPU recovery.
+- `hold=...`: read the reason and the journal. If a client disappeared,
+  confirm with its owner that the command **and descendants** have exited.
+  Stop the service, remove only the confirmed abandoned lease from
+  `/run/jobqd/leases/`, then start it again. Keep `clock-snapshot` so
+  jobqd can retry restoration.
+- `sudo jobq drain` aborts waiters, waits for granted work, and leaves
+  admission closed across restarts. To reopen after a successful drain,
+  stop the service, remove `/run/jobqd/draining`, and start the service.
+
+**Upgrade:** build the new release, run `sudo jobqd uninstall` using the
+old daemon, then `sudo ./install-system`. For a compatible client-only
+update, use `sudo ./install-system --client-only`. If migrating from legacy
+manual clock scripts, release their pins and remove `gpu-repin.service`
+first. The installer no longer invokes a script from a user's home directory.
+
+**Uninstall:** `sudo jobqd uninstall` waits for running jobs, restores clocks
+and removes the managed service and binaries. It refuses cleanup with
+unconfirmed leases or a saved clock snapshot. `/etc/jobqd.conf` is preserved.

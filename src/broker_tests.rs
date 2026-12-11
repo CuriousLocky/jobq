@@ -2,9 +2,9 @@ use super::*;
 use std::io::{BufRead, BufReader};
 use std::sync::atomic::AtomicUsize;
 
-struct TestDir(PathBuf);
+pub(super) struct TestDir(pub(super) PathBuf);
 impl TestDir {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
             "jobq-rs-test-{}-{}",
@@ -22,7 +22,16 @@ impl Drop for TestDir {
 }
 fn fixture() -> (TestDir, Broker) {
     let dir = TestDir::new();
-    let mut b = Broker::new(&dir.0, None).unwrap();
+    let mut b = Broker::new(
+        &dir.0,
+        None,
+        Config {
+            gpu_pci: "0000:66:00.0".into(),
+            reserve_gib: 0,
+            ..Config::default()
+        },
+    )
+    .unwrap();
     b.clocks.fake = true;
     (dir, b)
 }
@@ -50,6 +59,23 @@ fn line(r: &mut BufReader<UnixStream>) -> String {
     let mut s = String::new();
     r.read_line(&mut s).unwrap();
     s.trim_end().into()
+}
+#[test]
+fn exclusive_without_clock_controls_and_custom_reserve() {
+    let dir = TestDir::new();
+    let mut b = Broker::new(&dir.0, None, Config::default()).unwrap();
+    b.clocks.config.reserve_gib = memory().unwrap().0 - 1;
+    let _active = peer(&mut b, 1, 1000);
+    assert!(b.message(1, "V1 run timing 2 test").is_err());
+    b.message(1, "V1 run timing 1 test").unwrap();
+    b.clocks.config.reserve_gib = 0;
+    b.schedule().unwrap();
+    assert!(b.peers[&1].phase == Phase::Running);
+    assert!(!b.clocks.pinned());
+    let _second = peer(&mut b, 2, 1001);
+    b.message(2, "V1 run non-timing 1 test").unwrap();
+    b.schedule().unwrap();
+    assert!(b.peers[&2].phase == Phase::Waiting);
 }
 #[test]
 fn drain_aborts_waiters_and_restores_after_last_completion() {
@@ -82,7 +108,11 @@ fn drain_aborts_waiters_and_restores_after_last_completion() {
     b.schedule().unwrap();
     assert_eq!(line(&mut admin), "READY");
     assert!(!b.clocks.pinned());
-    assert!(Broker::new(&dir.0, None).unwrap().draining);
+    assert!(
+        Broker::new(&dir.0, None, Config::default())
+            .unwrap()
+            .draining
+    );
 }
 #[test]
 fn reset_pending_at_completion_invalidates_verdict() {
@@ -93,7 +123,9 @@ fn reset_pending_at_completion_invalidates_verdict() {
     let (rx, mut tx) = UnixStream::pair().unwrap();
     rx.set_nonblocking(true).unwrap();
     b.kmsg = Some(File::from(std::os::fd::OwnedFd::from(rx)));
-    tx.write_all(b"3,1,1,-;amdgpu 0000:c5:00.0: GPU reset(2) succeeded!\n")
+    b.event("amdgpu 0000:01:00.0: GPU reset begin!").unwrap();
+    assert!(!b.recovering && !b.peers[&1].invalid);
+    tx.write_all(b"3,1,1,-;amdgpu 0000:66:00.0: GPU reset(2) succeeded!\n")
         .unwrap();
     assert!(!b.message(1, "DONE").unwrap());
     assert_eq!(line(&mut client), "QUEUED 1");
@@ -109,7 +141,7 @@ fn orphan_lease_survives_restart() {
     b.schedule().unwrap();
     b.drop_peer(1);
     assert!(!b.hold.is_empty());
-    let mut restarted = Broker::new(&dir.0, None).unwrap();
+    let mut restarted = Broker::new(&dir.0, None, Config::default()).unwrap();
     let _client = peer(&mut restarted, 1, 1000);
     assert!(restarted.message(1, "V1 run timing 1 beta").is_err());
     assert!(restarted.message(1, "V1 drain").is_err());
@@ -139,7 +171,7 @@ fn failed_restoration_blocks_non_timing() {
 fn socket_fixture() {
     let root = std::env::var_os("JOBQ_TEST_DIR").expect("temporary fixture dir");
     let root = Path::new(&root);
-    let mut b = Broker::new(root, None).unwrap();
+    let mut b = Broker::new(root, None, Config::default()).unwrap();
     b.clocks.fake = true;
     let listener = UnixListener::bind(root.join("control.sock")).unwrap();
     let admin = UnixListener::bind(root.join("admin.sock")).unwrap();

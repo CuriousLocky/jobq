@@ -1,6 +1,9 @@
 #[path = "../clocks.rs"]
 mod clocks;
+#[path = "../config.rs"]
+mod config;
 use clocks::Clocks;
+use config::Config;
 use jobq::error;
 use std::{
     collections::BTreeMap,
@@ -85,7 +88,7 @@ struct Broker {
     roles: BTreeMap<(u32, String), u64>,
 }
 impl Broker {
-    fn new(dir: &Path, kmsg: Option<File>) -> io::Result<Self> {
+    fn new(dir: &Path, kmsg: Option<File>, config: Config) -> io::Result<Self> {
         let leases = dir.join("leases");
         fs::create_dir_all(&leases)?;
         let hold = if fs::read_dir(&leases)?.next().is_some() {
@@ -97,7 +100,7 @@ impl Broker {
         Ok(Self {
             peers: BTreeMap::new(),
             leases,
-            clocks: Clocks::new(dir),
+            clocks: Clocks::new(dir, config),
             kmsg,
             hold,
             recovering: false,
@@ -129,7 +132,7 @@ impl Broker {
         });
     }
     fn event(&mut self, message: &str) -> io::Result<()> {
-        if !message.contains("amdgpu 0000:c5:00.0:") {
+        if !message.contains(&format!("amdgpu {}:", self.clocks.config.gpu_pci)) {
             return Ok(());
         }
         let recovered = (message.contains("GPU reset(") && message.contains(") succeeded!"))
@@ -148,7 +151,7 @@ impl Broker {
             p.invalid = true;
             let _ = p.say(&format!("NOTICE INVALID timing result: {message}"));
         }
-        if recovered && self.clocks.pinned() {
+        if recovered && self.hold.is_empty() && self.clocks.pinned() {
             self.clocks.repin()?
         }
         Ok(())
@@ -216,6 +219,7 @@ impl Broker {
                     "V1 draining={} recovering={} hold={}\n",
                     self.draining, self.recovering, self.hold
                 );
+                status += &format!("policy {}\n", self.clocks.config.summary());
                 for (i, p) in &self.peers {
                     let label = match p.phase {
                         Phase::Waiting => "waiting",
@@ -245,8 +249,11 @@ impl Broker {
                 let mem = mem
                     .parse::<u64>()
                     .map_err(|_| error("bad memory request"))?;
-                if mem == 0 || mem > memory()?.0.saturating_sub(16) {
-                    return Err(error("memory request outside machine capacity"));
+                let capacity = memory()?.0.saturating_sub(self.clocks.config.reserve_gib);
+                if mem == 0 || mem > capacity {
+                    return Err(error(format!(
+                        "memory request outside machine capacity (1..={capacity} GiB)"
+                    )));
                 }
                 let p = self.peers.get_mut(&id).unwrap();
                 p.phase = Phase::Waiting;
@@ -350,7 +357,7 @@ impl Broker {
         let (total, available) = memory()?;
         let mut budget = available
             .min(total.saturating_sub(running))
-            .saturating_sub(16);
+            .saturating_sub(self.clocks.config.reserve_gib);
         if running > 0
             && self
                 .peers
@@ -361,7 +368,7 @@ impl Broker {
         }
         if let Some(id) = self.pick(true, budget) {
             if !self.turn_non || self.pick(false, budget).is_none() {
-                if !self.clocks.pinned() {
+                if self.clocks.enabled() && !self.clocks.pinned() {
                     self.clocks.pin()?
                 }
                 if let Some(wait) = self.clocks.ready.checked_duration_since(Instant::now()) {
@@ -508,18 +515,55 @@ fn pollfd(fd: i32) -> libc::pollfd {
         revents: 0,
     }
 }
+fn monitor(cfg: &Config) -> io::Result<Option<File>> {
+    if !cfg.monitor_gpu {
+        return Ok(None);
+    }
+    let mut k = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open("/dev/kmsg")
+        .map_err(|e| error(format!("monitor_gpu requires /dev/kmsg: {e}")))?;
+    k.seek(SeekFrom::End(0))?;
+    Ok(Some(k))
+}
+
+fn load_config(path: &Path) -> io::Result<Config> {
+    let cfg = Config::load(path)?;
+    let (total, _) = memory()?;
+    if cfg.reserve_gib >= total {
+        return Err(error(format!("reserve_gib must be less than {total} GiB")));
+    }
+    Ok(cfg)
+}
+
 fn main() -> io::Result<()> {
     let mut args = std::env::args_os().skip(1);
     if let Some(action) = args.next() {
         const USAGE: &str = "\
 Usage: jobqd
+       jobqd check [CONFIG]
        sudo jobqd uninstall
        jobqd help | --help | -h
 
-With no arguments, run the host queue and GPU clock manager (normally started by systemd).
+With no arguments, run the host queue using /etc/jobqd.conf (normally started by systemd).
+check       Verify configuration and readable clock controls without writing to hardware.
 uninstall   Abort queued jobs, wait for running jobs, restore clocks, and remove
             the managed system service and its binaries.";
         let next = args.next();
+        if action == "check" && args.next().is_none() {
+            let path = next
+                .map(PathBuf::from)
+                .unwrap_or_else(|| config::DEFAULT_PATH.into());
+            let cfg = load_config(&path)?;
+            println!("{}", cfg.summary());
+            let clocks = Clocks::new(Path::new("/run/jobqd"), cfg);
+            let (_, policies) = clocks.plan()?;
+            println!("Clock checks passed ({} CPU policies).", policies.len());
+            monitor(&clocks.config)?;
+            println!("Configuration OK. No clock writes attempted.");
+            return Ok(());
+        }
         let uninstall_help =
             action == "uninstall" && next.as_deref().is_some_and(|v| v == "--help" || v == "-h");
         if (uninstall_help && args.next().is_none())
@@ -556,11 +600,8 @@ uninstall   Abort queued jobs, wait for running jobs, restore clocks, and remove
     {
         return Err(error("restore previous clock owner before starting jobqd"));
     }
-    let mut k = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open("/dev/kmsg")?;
-    k.seek(SeekFrom::End(0))?;
+    let cfg = load_config(Path::new(config::DEFAULT_PATH))?;
+    let k = monitor(&cfg)?;
     // Never ignore unconfirmed work or saved policies from an older deployment.
     let legacy_leases = dir.join("leases");
     if dir.join("clock-snapshot").exists()
@@ -571,7 +612,10 @@ uninstall   Abort queued jobs, wait for running jobs, restore clocks, and remove
     }
     let private = Path::new("/run/jobqd");
     fs::set_permissions(private, fs::Permissions::from_mode(0o700))?;
-    let b = Broker::new(private, Some(k))?;
+    let mut b = Broker::new(private, k, cfg)?;
+    if b.hold.is_empty() {
+        b.clocks.restore()?;
+    }
     let path = dir.join("control.sock");
     if path.exists() {
         fs::remove_file(&path)?
