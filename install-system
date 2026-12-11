@@ -1,0 +1,55 @@
+#!/bin/bash
+set -euo pipefail
+cd -- "$(dirname -- "$0")"
+if (( EUID != 0 )); then echo 'Run with sudo after cargo build --release --locked.' >&2; exit 1; fi
+if (( $# > 1 )) || [[ $# == 1 && $1 != --take-over && $1 != --client-only ]]; then
+    echo "Usage: sudo ./install-system [--take-over | --client-only]" >&2; exit 2
+fi
+if [[ ${1:-} == --client-only ]]; then
+    [[ -f /usr/local/share/jobq-rs/installed ]] || { echo "No managed installation." >&2; exit 1; }
+    # Rename on the same filesystem so existing clients keep their executable.
+    tmp=$(mktemp /usr/local/bin/.jobq.XXXXXXXX)
+    trap 'rm -f -- "$tmp"' EXIT
+    install -m 0755 target/release/jobq "$tmp"
+    mv -fT -- "$tmp" /usr/local/bin/jobq
+    echo 'Updated jobq client. The daemon and queued jobs are unchanged.'
+    exit 0
+fi
+for f in jobq jobqd; do
+    test -x "target/release/$f" || { echo 'Build both release binaries first.' >&2; exit 1; }
+done
+owner=/usr/local/share/jobq-rs
+unit=/etc/systemd/system/jobq.service
+if [[ ! -f $owner/installed ]]; then
+    for path in /usr/local/bin/jobq /usr/local/bin/jobqd "$unit"; do
+        [[ ! -e $path ]] || { echo "Existing unmanaged $path; remove/migrate it first." >&2; exit 1; }
+    done
+fi
+if systemctl is-active --quiet jobq.service; then
+    echo 'Queue is running. Drain and uninstall it before replacing it.' >&2; exit 1
+fi
+if [[ -f /run/gpu-gc-clock-defaults.json || -e /etc/systemd/system/gpu-repin.service ]]; then
+    if [[ ${1:-} != --take-over || -z ${SUDO_USER:-} ]]; then
+        echo 'Manual clocks/repinning present. When experiments are idle use --take-over or reset-clock.' >&2
+        exit 1
+    fi
+    "$(getent passwd "$SUDO_USER" | cut -d: -f6)/Scripts/reset-clock"
+fi
+install -d -m 0755 "$owner"
+touch "$owner/installed"
+install -m 0755 target/release/{jobq,jobqd} /usr/local/bin/
+install -m 0644 jobq.service "$unit"
+systemctl daemon-reload
+systemctl enable --now jobq.service
+for ((i=0;i<30;i++)); do
+    if report=$(JOBQ_SOCKET=/run/jobq/control.sock /usr/local/bin/jobq status 2>/dev/null); then
+        echo "$report"
+        if [[ $(head -n1 <<<"$report") != "V1 draining=false recovering=false hold=" ]]; then
+            echo 'Service is reachable but not admitting work; inspect status before use.' >&2; exit 1
+        fi
+        echo 'Installed. Local users can run jobq immediately.'; exit 0
+    fi
+    sleep 0.2
+done
+echo 'Queue failed readiness check. Inspect journalctl -u jobq.service.' >&2
+exit 1

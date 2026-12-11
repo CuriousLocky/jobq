@@ -1,0 +1,10 @@
+[package]
+name = "jobq"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Foreground cooperative machine reservations for Linux"
+license = "WTFPL"
+
+[dependencies]
+libc = "0.2"

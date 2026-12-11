@@ -1,0 +1,25 @@
+[Unit]
+Description=Foreground research job queue and GPU clock recovery
+After=systemd-udev-trigger.service
+
+[Service]
+ExecStart=/usr/local/bin/jobqd
+User=root
+Group=root
+RuntimeDirectory=jobq jobqd
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+UMask=0077
+Restart=on-failure
+RestartSec=5
+# Granted foreground commands run outside this unit. Drain rather than
+# assuming that killing the scheduler stops those workloads.
+TimeoutStopSec=infinity
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

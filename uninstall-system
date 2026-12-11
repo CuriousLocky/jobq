@@ -1,0 +1,39 @@
+#!/bin/bash
+set -euo pipefail
+if (( EUID != 0 )); then echo 'Run with sudo.' >&2; exit 1; fi
+owner=/usr/local/share/jobq-rs
+if [[ ! -f $owner/installed ]]; then echo "No managed Rust installation."; exit 0; fi
+unit=/etc/systemd/system/jobq.service
+if [[ -f $unit ]]; then
+    # SIGTERM closes admission, aborts waiters, drains grants, and restores
+    # clocks. An explicit systemd stop also cancels automatic restarts.
+    systemctl stop jobq.service
+fi
+shopt -s nullglob
+leases=(/run/jobqd/leases/* /run/jobq/leases/*)
+if (( ${#leases[@]} )) || [[ -e /run/jobqd/clock-snapshot || -e /run/jobq/clock-snapshot ]]; then
+    echo "Unconfirmed workloads or clock snapshot remain. Resolve before uninstalling." >&2
+    exit 1
+fi
+if [[ -f $unit ]]; then
+    systemctl disable jobq.service
+fi
+rm -f -- "$unit"
+systemctl daemon-reload
+rm -f -- /run/jobq/control.sock /run/jobq/draining /run/jobqd/{admin.sock,draining}
+for path in /run/jobq/leases /run/jobq /run/jobqd/leases /run/jobqd; do
+    if [[ -d $path ]]; then rmdir "$path"; fi
+done
+if [[ -f $owner/created-group ]]; then
+    if getent group jobq-users >/dev/null; then groupdel jobq-users; fi
+elif [[ -f $owner/added-member ]]; then
+    member=$(cat "$owner/added-member")
+    if id -nG "$member" 2>/dev/null | tr ' ' '\n' | grep -Fxq jobq-users; then
+        gpasswd -d "$member" jobq-users
+    fi
+fi
+rm -f -- /usr/local/bin/jobq
+rm -f -- "$owner"/{installed,created-group,added-member}
+rmdir "$owner"
+rm -f -- /usr/local/bin/jobqd
+echo 'Job queue uninstalled.'
